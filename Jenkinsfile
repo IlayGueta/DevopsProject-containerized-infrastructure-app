@@ -41,7 +41,7 @@ podTemplate(
     ]
 ) {
     node(POD_LABEL) {
-        stage('chackout') {
+        stage('checkout') {
             container('jnlp') {
                 sh '/usr/bin/git config --global http.sslVerify false'
                 checkout scm
@@ -106,10 +106,60 @@ podTemplate(
         }
 
         stage('Deploy') {
-            container('helm') {
-                echo "Deploying application with Helm..."
-                
-                sh "helm template hello-newapp ./chart > hello-newapp.yaml"
+            withEnv(["APP_NAME=${appName}"]) {
+
+                container('jnlp') {
+                    dir('gitops') {
+                        deleteDir()
+                    }
+
+                    sh '''
+                        set -eu
+
+                        git -c http.sslVerify=true clone --branch main \
+                          https://github.com/IlayGueta/DevopsProject-infrastructure-GitOps.git gitops
+
+                        mkdir -p gitops/systems/hr/dev
+                    '''
+                }
+
+                container('helm') {
+                    sh '''
+                        set -eu
+
+                        helm template "$APP_NAME" ./chart \
+                          --namespace hr \
+                          --set-string image.tag="$BUILD_NUMBER" \
+                          > "gitops/systems/hr/dev/$APP_NAME.yaml"
+                    '''
+                }
+
+                container('jnlp') {
+                    withCredentials([
+                        gitUsernamePassword(
+                            credentialsId: 'github',
+                            gitToolName: 'Default'
+                        )
+                    ]) {
+                        sh '''
+                            set -eu
+                            cd gitops
+
+                            git config user.name "Jenkins"
+                            git config user.email "jenkins@ci.local"
+
+                            git add "systems/hr/dev/$APP_NAME.yaml"
+
+                            if git diff --cached --quiet; then
+                                echo "No changes to commit"
+                                exit 0
+                            fi
+
+                            git commit -m "Deploy $APP_NAME:$BUILD_NUMBER to hr/dev"
+                            git -c http.sslVerify=true push origin main
+                        '''
+                    }
+                }
             }
         }
     }
