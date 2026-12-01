@@ -1,5 +1,5 @@
 def appName = "ilay-infrastructure-api"
-def repo = "ilagueta"  // Replace with your DockerHub username
+def repo = "ilaygueta"  // Replace with your DockerHub username
 def appimage = "${repo}/${appName}"
 def apptag = "${env.BUILD_NUMBER}"
 
