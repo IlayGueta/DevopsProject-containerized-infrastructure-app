@@ -157,6 +157,7 @@ try {
                             set -eu
 
                             helm template "$APP_NAME" ./chart \
+                              -f ./chart/values-dev.yaml \
                               --namespace hr \
                               --set-string image.repository="$IMAGE_REPO" \
                               --set-string image.tag="$IMAGE_TAG" \
