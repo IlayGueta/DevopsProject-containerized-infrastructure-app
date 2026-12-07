@@ -2,6 +2,12 @@
 
 A containerized Python REST API that simulates infrastructure machine provisioning.
 
+**Related repositories**
+
+- [GitOps deployment configuration](https://github.com/IlayGueta/DevopsProject-infrastructure-GitOps)
+- [Docker Hub image](https://hub.docker.com/r/ilaygueta/ilay-infrastructure-api)
+- [Terraform AWS builder](https://github.com/IlayGueta/DevopsProject-infrastructure-Terraform) — separate infrastructure exercise.
+
 The application is built with Flask, validates machine data with Pydantic, stores machine records in a JSON file, and can run locally, inside a Docker container, or inside Kubernetes using Helm.
 
 ---
@@ -25,7 +31,10 @@ The application is built with Flask, validates machine data with Pydantic, store
 - Kubernetes readiness and liveness health probes
 - Internal Kubernetes Service
 - NGINX Ingress support
-- Helm upgrade and rollback support
+- Jenkins CI pipeline with Trivy, SonarQube and a smoke test
+- GitOps delivery through Argo CD
+- Environment-specific Helm values
+- Helm upgrade and rollback support for standalone Helm releases
 
 ---
 
@@ -39,6 +48,10 @@ The application is built with Flask, validates machine data with Pydantic, store
 - Kubernetes
 - Helm
 - NGINX Ingress Controller
+- Jenkins
+- Trivy
+- SonarQube
+- Argo CD
 - Git
 
 ---
@@ -49,6 +62,8 @@ The application is built with Flask, validates machine data with Pydantic, store
 .
 ├── app.py
 ├── Dockerfile
+├── Jenkinsfile
+├── Jenkinsfile.docker
 ├── .dockerignore
 ├── .gitignore
 ├── requirements.txt
@@ -57,6 +72,9 @@ The application is built with Flask, validates machine data with Pydantic, store
 ├── chart/
 │   ├── Chart.yaml
 │   ├── values.yaml
+│   ├── values-dev.yaml
+│   ├── values-qa.yaml
+│   ├── values-prd.yaml
 │   └── templates/
 │       ├── _helpers.tpl
 │       ├── deployment.yaml
@@ -91,7 +109,10 @@ The application is built with Flask, validates machine data with Pydantic, store
 - `Dockerfile` — instructions for building the Docker image
 - `.dockerignore` — excludes unnecessary files from the Docker build context
 - `chart/Chart.yaml` — Helm chart metadata
-- `chart/values.yaml` — configurable Helm deployment values
+- `Jenkinsfile` — active Kubernetes-agent CI and GitOps publishing pipeline
+- `Jenkinsfile.docker` — separate Docker pipeline using a Jenkins shared library
+- `chart/values.yaml` — shared Helm defaults
+- `chart/values-dev.yaml`, `chart/values-qa.yaml`, `chart/values-prd.yaml` — environment-specific overrides
 - `chart/templates/deployment.yaml` — Kubernetes Deployment
 - `chart/templates/service.yaml` — Kubernetes Service
 - `chart/templates/ingress.yaml` — Kubernetes Ingress
@@ -410,7 +431,7 @@ The current Helm deployment does not configure persistent Kubernetes storage.
 
 The application stores machine data locally inside each Pod. For this reason, the default Helm configuration uses one replica.
 
-Data written inside a Pod may be lost if that Pod is deleted or replaced.
+Data written inside a Pod may be lost if that Pod is deleted or replaced. QA and PRD demonstrate two and three replicas in their manifests, but are not deployed. Separate Pods do not share their JSON files; production use would require a suitable shared data store and coordinated writes.
 
 ---
 
@@ -446,7 +467,7 @@ The application includes a Helm chart under:
 chart/
 ```
 
-The chart deploys:
+The chart defines the following Kubernetes resources and settings:
 
 - Kubernetes Deployment
 - Kubernetes Service
@@ -459,7 +480,7 @@ The chart deploys:
 
 ## Prerequisites
 
-Before deploying with Helm, make sure the following are available:
+Before rendering or installing the chart, make sure the following are available:
 
 - Docker
 - Kubernetes cluster
@@ -483,7 +504,7 @@ Default Helm values are defined in:
 chart/values.yaml
 ```
 
-Current configuration:
+Shared defaults (the active DEV Ingress host is overridden by `values-dev.yaml`):
 
 ```yaml
 replicaCount: 1
@@ -533,14 +554,57 @@ and forwards traffic to the application on port `5000`.
 The traffic flow is:
 
 ```text
-Ingress
-   |
-   v
-Service :80
-   |
-   v
-Pod / Flask :5000
+Client -> NGINX Ingress Controller (Host / Path rules)
+       -> Application Service :80 -> Pod / Flask :5000
 ```
+
+---
+
+## Environment-specific configuration
+
+Helm automatically loads `chart/values.yaml`. Passing an environment file with `-f` overrides the corresponding defaults, and CLI values supplied with `--set` or `--set-string` have higher priority. The Jenkins pipeline explicitly selects `values-dev.yaml` and sets the image tag to the build number.
+
+| Setting | DEV | QA | PRD |
+| --- | --- | --- | --- |
+| Helm values override | `chart/values-dev.yaml` | `chart/values-qa.yaml` | `chart/values-prd.yaml` |
+| Resource name and application label | `ilay-infrastructure-api` | `ilay-infrastructure-api-qa` | `ilay-infrastructure-api-prd` |
+| Replicas | 1 | 2 | 3 |
+| CPU request / limit per container | 100m / 500m | 150m / 600m | 200m / 1000m |
+| Memory request / limit per container | 128Mi / 256Mi | 192Mi / 384Mi | 256Mi / 512Mi |
+| Ingress host | `dev.infrastructure.local` | `qa.infrastructure.local` | `prd.infrastructure.local` |
+| Manifest updates | Jenkins | Manual rendering | Manual rendering |
+| Argo CD deployment | Active (`hr`) | Not configured | Not configured |
+
+QA and PRD settings demonstrate environment separation; they are not capacity recommendations or tested production configurations. The release name is independent of the values file and is used by `_helpers.tpl` to generate consistent resource names and labels.
+
+---
+
+## Jenkins CI and GitOps delivery
+
+```mermaid
+flowchart LR
+    A[Application repository] --> B[Jenkins CI]
+    B -->|Versioned image| C[Docker Hub]
+    B -->|Render DEV manifest| D[GitOps main branch]
+    D --> E[Argo CD]
+    E --> F[Kubernetes hr namespace]
+    C -->|Pull image| F
+```
+
+The active `Jenkinsfile` uses a Kubernetes-based agent. After checkout, it builds the Docker image in parallel with a Trivy filesystem scan and SonarQube analysis. A smoke test checks `/health` before the image is pushed to Docker Hub with the Jenkins build number as its tag. Jenkins uses managed credentials for authentication.
+
+The Deploy stage clones the GitOps repository, renders the chart and commits the changed DEV manifest to `main`:
+
+```sh
+helm template "$APP_NAME" ./chart \
+  -f ./chart/values-dev.yaml \
+  --namespace hr \
+  --set-string image.repository="$IMAGE_REPO" \
+  --set-string image.tag="$IMAGE_TAG" \
+  > "gitops/systems/hr/dev/$APP_NAME.yaml"
+```
+
+`helm template` only generates YAML. Argo CD discovers the DEV manifest, creates the namespace if required and reconciles the Deployment, Service and Ingress. The pipeline does not update QA or PRD; their manifests were rendered separately using their own values files and release names. See the [GitOps README](https://github.com/IlayGueta/DevopsProject-infrastructure-GitOps) for application synchronization and Git-based rollback.
 
 ---
 
@@ -550,12 +614,17 @@ Before deploying, validate the chart:
 
 ```bash
 helm lint ./chart
+helm lint ./chart -f ./chart/values-dev.yaml
+helm lint ./chart -f ./chart/values-qa.yaml
+helm lint ./chart -f ./chart/values-prd.yaml
 ```
 
 Render the Kubernetes manifests without installing them:
 
 ```bash
-helm template flask-monitor ./chart
+helm template ilay-infrastructure-api ./chart -f ./chart/values-dev.yaml
+helm template ilay-infrastructure-api-qa ./chart -f ./chart/values-qa.yaml
+helm template ilay-infrastructure-api-prd ./chart -f ./chart/values-prd.yaml
 ```
 
 A successful lint should report:
@@ -566,33 +635,27 @@ A successful lint should report:
 
 ---
 
-## Install NGINX Ingress Controller
+## NGINX Ingress Controller
 
-The Helm chart is configured to use the NGINX Ingress Controller.
+The existing lab uses the NGINX controller with IngressClass `nginx` (`nginx.org/ingress-controller`). Verify the existing installation before attempting to install another controller:
 
-Install it with Helm:
-
-```bash
-helm upgrade --install ingress-nginx ingress-nginx \
-  --repo https://kubernetes.github.io/ingress-nginx \
-  --namespace ingress-nginx \
-  --create-namespace
+```powershell
+kubectl get pods,svc -n nginx-ingress
+kubectl get ingressclass
 ```
 
-Verify the controller:
-
-```bash
-kubectl get pods -n ingress-nginx
-```
+The controller is exposed through Service `nginx-ingress-controller`, type NodePort, with port `80` and NodePort `31080`. A controller must already be installed for the Ingress rules to take effect.
 
 ---
 
-## Install the Application
+## Install the Application (standalone Helm exercise)
 
-Deploy the application:
+The following direct Helm install, upgrade, rollback and uninstall commands are for a separate test release, not the Argo CD-managed DEV deployment. Use a separate test cluster or an isolated namespace and a distinct ingress host to avoid conflicts. For GitOps-managed DEV, change the source configuration, run Jenkins and let Argo CD synchronize the manifest.
+
+For the standalone exercise, deploy the application:
 
 ```bash
-helm install flask-monitor ./chart
+helm install ilay-infrastructure-api-demo ./chart --set ingress.host=demo.infrastructure.local
 ```
 
 Verify the Kubernetes resources:
@@ -642,59 +705,54 @@ If the application repeatedly fails the liveness check, Kubernetes can restart t
 
 ## Access Through Ingress
 
-The default Ingress host is:
+The active DEV Ingress uses `dev.infrastructure.local`, overridden by `chart/values-dev.yaml`. The shared default in `values.yaml` remains `infrastructure.local`. The standalone Helm example above uses `demo.infrastructure.local` to avoid conflicting with DEV.
 
-```text
-infrastructure.local
-```
-
-The host can be customized through `values.yaml`.
-
-For example:
-
-```bash
-helm upgrade flask-monitor ./chart \
-  --set ingress.host=myapp.example.com
-```
+For a standalone Helm release, the host can be customized using `--set ingress.host=myapp.example.com`. For DEV managed by Argo CD, edit the environment values in Git and run Jenkins instead.
 
 ---
 
-## Local kind / Docker Desktop Access
+## Local DEV access
 
-When Kubernetes is running through kind or Docker Desktop, the external IP assigned to the NGINX Ingress Controller may belong to an internal Docker network and may not be directly reachable from the host machine.
+The local lab uses the NGINX Ingress Controller in namespace `nginx-ingress`. Its Service, `nginx-ingress-controller`, is a NodePort Service exposing HTTP on Service port `80` and NodePort `31080`. The application has its own ClusterIP Service in `hr` (port `80` to container port `5000`).
 
-In that case, forward a local port to the Ingress Controller:
+To test actual Ingress routing without changing local DNS, keep this command running in one terminal:
 
-```bash
-kubectl port-forward \
-  -n ingress-nginx \
-  service/ingress-nginx-controller \
-  8080:80
+```powershell
+kubectl -n nginx-ingress port-forward svc/nginx-ingress-controller 8083:80
 ```
 
-Then test the application:
+In another terminal (Windows PowerShell):
 
-```bash
-curl -H "Host: infrastructure.local" http://localhost:8080/
+```powershell
+curl.exe --fail -H "Host: dev.infrastructure.local" http://localhost:8083/health
 ```
 
-Test the health endpoint:
+The explicit HTTP Host header selects the DEV Ingress rule. Browser access using the hostname requires local name resolution and a reachable Ingress endpoint; the port-forward test does not validate DNS or direct NodePort reachability.
 
-```bash
-curl -H "Host: infrastructure.local" http://localhost:8080/health
+To bypass the Ingress and test the application Service directly, run:
+
+```powershell
+kubectl -n hr port-forward svc/ilay-infrastructure-api 8082:80
+```
+
+Then, from another terminal:
+
+```powershell
+curl.exe --fail http://localhost:8082/health
+curl.exe --fail http://localhost:8082/machines
 ```
 
 ---
 
 ## Customize the Deployment
 
-The Helm chart can be customized without modifying the Kubernetes templates.
+The Helm chart can be customized without modifying the Kubernetes templates. The following examples apply to the standalone Helm exercise only.
 
 For example, change the replica count:
 
 ```bash
-helm upgrade flask-monitor ./chart \
-  --set replicaCount=2
+helm upgrade ilay-infrastructure-api-demo ./chart \
+  --set replicaCount=2 --set ingress.host=demo.infrastructure.local
 ```
 
 Verify the Pods:
@@ -706,39 +764,39 @@ kubectl get pods
 Values can also be overridden using another values file:
 
 ```bash
-helm upgrade flask-monitor ./chart -f my-values.yaml
+helm upgrade ilay-infrastructure-api-demo ./chart -f ./chart/values-qa.yaml --set ingress.host=demo.infrastructure.local
 ```
 
 ---
 
 ## Helm Upgrade
 
-After changing `values.yaml`, apply the new configuration:
+For the standalone release only, apply new configuration after editing `values.yaml` (retain its separate host):
 
 ```bash
-helm upgrade flask-monitor ./chart
+helm upgrade ilay-infrastructure-api-demo ./chart --set ingress.host=demo.infrastructure.local
 ```
 
 View release history:
 
 ```bash
-helm history flask-monitor
+helm history ilay-infrastructure-api-demo
 ```
 
 ---
 
 ## Helm Rollback
 
-Rollback to a previous revision:
+For the standalone release, roll back to a previous Helm revision. GitOps-managed deployments instead roll back by restoring a previous manifest in Git:
 
 ```bash
-helm rollback flask-monitor <revision>
+helm rollback ilay-infrastructure-api-demo <revision>
 ```
 
 Example:
 
 ```bash
-helm rollback flask-monitor 1
+helm rollback ilay-infrastructure-api-demo 1
 ```
 
 Verify the deployment afterward:
@@ -762,7 +820,7 @@ The release notes include useful commands for checking the deployment and access
 They can also be displayed later with:
 
 ```bash
-helm get notes flask-monitor
+helm get notes ilay-infrastructure-api-demo
 ```
 
 ---
@@ -772,14 +830,10 @@ helm get notes flask-monitor
 Remove the application:
 
 ```bash
-helm uninstall flask-monitor
+helm uninstall ilay-infrastructure-api-demo
 ```
 
-To also remove the NGINX Ingress Controller:
-
-```bash
-helm uninstall ingress-nginx -n ingress-nginx
-```
+Do not uninstall the shared NGINX controller when removing this standalone release; other applications may depend on it.
 
 ---
 
@@ -795,6 +849,18 @@ helm uninstall ingress-nginx -n ingress-nginx
 - Flask's built-in server is suitable for development and project demonstrations.
 - For a production deployment, use a production WSGI server such as Gunicorn.
 - Kubernetes persistent storage is not configured in the current version.
+
+---
+
+## Validation
+
+Verified in the local lab on 7 December 2026:
+
+- Helm lint and template rendering succeeded for the three environment values files.
+- QA and PRD manifests were rendered and pushed to Git; the Jenkins pipeline completed successfully and published the updated DEV manifest with `dev.infrastructure.local`.
+- The DEV `/health` endpoint responded through the NGINX Ingress Controller port-forward with the matching HTTP Host header.
+
+QA and PRD were not deployed or runtime-tested. Local hostname resolution was not verified.
 
 ---
 
